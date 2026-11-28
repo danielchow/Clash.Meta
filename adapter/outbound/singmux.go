@@ -83,6 +83,10 @@ func (s *SingMux) ProxyInfo() C.ProxyInfo {
 	return info
 }
 
+func (s *SingMux) UnderlyingAdapter() C.ProxyAdapter {
+	return s.ProxyAdapter
+}
+
 // Close implements C.ProxyAdapter
 func (s *SingMux) Close() error {
 	if s.client != nil {
