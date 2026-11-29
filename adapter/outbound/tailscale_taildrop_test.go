@@ -329,3 +329,122 @@ func TestTaildropNonClobberingPathErrors(t *testing.T) {
 		t.Fatal("expected ENOTDIR")
 	}
 }
+
+func TestBuildTailscaleMaskedPrefsClearsExitNodeWhenEmpty(t *testing.T) {
+	mp, err := buildTailscaleMaskedPrefs(TailscaleOption{Name: "ts", ExitNode: ""})
+	if err != nil {
+		t.Fatalf("buildTailscaleMaskedPrefs returned err: %v", err)
+	}
+	if mp == nil {
+		t.Fatal("expected non-nil MaskedPrefs to clear persisted exit-node state")
+	}
+	if !mp.ExitNodeIPSet || !mp.ExitNodeIDSet || !mp.AutoExitNodeSet {
+		t.Fatalf("expected all exit node clear flags set, got ip=%v id=%v auto=%v",
+			mp.ExitNodeIPSet, mp.ExitNodeIDSet, mp.AutoExitNodeSet)
+	}
+	if mp.ExitNodeIP.IsValid() || mp.ExitNodeID != "" || mp.AutoExitNode != "" {
+		t.Fatalf("expected zero exit node values, got ip=%v id=%q auto=%q",
+			mp.ExitNodeIP, mp.ExitNodeID, mp.AutoExitNode)
+	}
+
+	autoMP, err := buildTailscaleMaskedPrefs(TailscaleOption{Name: "ts", ExitNode: "auto:any"})
+	if err != nil {
+		t.Fatalf("buildTailscaleMaskedPrefs auto returned err: %v", err)
+	}
+	if autoMP == nil || !autoMP.AutoExitNodeSet || autoMP.AutoExitNode == "" {
+		t.Fatalf("expected auto exit node set, got %+v", autoMP)
+	}
+}
+
+func TestTailscaleStartErrorRecordedOnFailure(t *testing.T) {
+	home := t.TempDir()
+	oldHome := C.Path.HomeDir()
+	C.SetHomeDir(home)
+	t.Cleanup(func() { C.SetHomeDir(oldHome) })
+
+	badState := filepath.Join(home, "blocked-state")
+	if err := os.WriteFile(badState, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	node, err := NewTailscale(TailscaleOption{Name: "ts-err", StateDir: "blocked-state"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+
+	if node.StartError() != nil {
+		t.Fatalf("StartError before start = %v, want nil", node.StartError())
+	}
+	if err := node.start(); err == nil {
+		t.Fatal("expected start failure")
+	}
+	if node.StartError() == nil {
+		t.Fatal("expected StartError to record failure after start error")
+	}
+}
+
+func TestTaildropExportNotifyEmitsAfterDeleteAndDeduplicatesRetryErrors(t *testing.T) {
+	var events []TaildropExportEvent
+	SetTaildropExportNotify(func(ev TaildropExportEvent) {
+		events = append(events, ev)
+	})
+	t.Cleanup(func() { SetTaildropExportNotify(nil) })
+
+	dir := t.TempDir()
+	receiver := &Tailscale{
+		ctx:    context.Background(),
+		option: TailscaleOption{Name: "ts-notify", DropDir: dir},
+	}
+
+	failInbox := &testTaildropInbox{data: "abc", size: 3, deleteErr: errors.New("ack failed")}
+	if err := receiver.exportWaitingFile(failInbox, apitype.WaitingFile{Name: "f1.txt"}); err == nil {
+		t.Fatal("expected delete failure")
+	}
+	if len(events) != 0 {
+		t.Fatalf("got %d events before inbox ack succeeded, want 0", len(events))
+	}
+
+	okInbox := &testTaildropInbox{data: "abc", size: 3}
+	if err := receiver.exportWaitingFile(okInbox, apitype.WaitingFile{Name: "f2.txt"}); err != nil {
+		t.Fatalf("exportWaitingFile = %v", err)
+	}
+	if len(events) != 1 || events[0].Err != nil || events[0].FileName != "f2.txt" || events[0].Size != 3 {
+		t.Fatalf("unexpected success event: %+v", events)
+	}
+
+	events = nil
+	badDir := filepath.Join(t.TempDir(), "blocked")
+	if err := os.WriteFile(badDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	failReceiver := &Tailscale{
+		ctx:    context.Background(),
+		option: TailscaleOption{Name: "ts-dedup", DropDir: badDir},
+	}
+	blockedInbox := &testTaildropInbox{data: "abc", size: 3}
+	lastErr := map[string]string{}
+	waiting := []apitype.WaitingFile{{Name: "blocked.txt", Size: 3}}
+
+	if !failReceiver.drainTaildropBatch(blockedInbox, waiting, lastErr) {
+		t.Fatal("expected first drainTaildropBatch to report failure")
+	}
+	if !failReceiver.drainTaildropBatch(blockedInbox, waiting, lastErr) {
+		t.Fatal("expected second drainTaildropBatch to report failure")
+	}
+	if len(events) != 1 || events[0].Err == nil || events[0].FileName != "blocked.txt" {
+		t.Fatalf("duplicate retry error emitted %d events (%+v), want 1", len(events), events)
+	}
+
+	if err := os.Remove(badDir); err != nil {
+		t.Fatal(err)
+	}
+	if failReceiver.drainTaildropBatch(blockedInbox, waiting, lastErr) {
+		t.Fatal("expected drainTaildropBatch to succeed after storage recovery")
+	}
+	if len(lastErr) != 0 {
+		t.Fatalf("expected lastExportErr cleared after recovery, got %+v", lastErr)
+	}
+	if len(events) != 2 || events[1].Err != nil || events[1].FileName != "blocked.txt" {
+		t.Fatalf("expected success event after recovery, got %+v", events)
+	}
+}

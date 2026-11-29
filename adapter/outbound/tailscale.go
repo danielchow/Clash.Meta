@@ -26,6 +26,7 @@ import (
 	"github.com/metacubex/mihomo/log"
 
 	ts "github.com/metacubex/tailscale"
+	"github.com/metacubex/tailscale/client/local"
 	"github.com/metacubex/tailscale/client/tailscale/apitype"
 	"github.com/metacubex/tailscale/envknob"
 	_ "github.com/metacubex/tailscale/feature/taildrop"
@@ -39,13 +40,40 @@ import (
 )
 
 var (
-	errTailscaleClosed = errors.New("tailscale outbound closed")
+	errTailscaleClosed     = errors.New("tailscale outbound closed")
+	errTailscaleNotStarted = errors.New("tailscale outbound not started")
 
 	tailscaleStateOwnersMu sync.Mutex
 	tailscaleStateOwners   = map[string]*Tailscale{}
 
 	tailscaleTunGeneration atomic.Uint64
+
+	taildropExportNotifyMu sync.RWMutex
+	taildropExportNotify   func(TaildropExportEvent)
 )
+
+type TaildropExportEvent struct {
+	ProxyName string
+	FileName  string
+	Path      string
+	Size      int64
+	Err       error
+}
+
+func SetTaildropExportNotify(fn func(TaildropExportEvent)) {
+	taildropExportNotifyMu.Lock()
+	taildropExportNotify = fn
+	taildropExportNotifyMu.Unlock()
+}
+
+func emitTaildropExportEvent(ev TaildropExportEvent) {
+	taildropExportNotifyMu.RLock()
+	fn := taildropExportNotify
+	taildropExportNotifyMu.RUnlock()
+	if fn != nil {
+		fn(ev)
+	}
+}
 
 // MarkTailscaleTunStarted increments the TUN generation counter so a Tailscale
 // outbound finishing server.Start concurrently with VPN activation triggers a
@@ -243,13 +271,41 @@ func (t *Tailscale) StartReceiver() {
 	if t.option.DropDir == "" {
 		return
 	}
+	t.StartBackground()
+}
+
+func (t *Tailscale) StartBackground() {
 	t.receiverOnce.Do(func() {
 		go func() {
 			if err := t.start(); err != nil && t.ctx.Err() == nil {
-				log.Warnln("[Tailscale](%s) receiver start: %v", t.option.Name, err)
+				log.Warnln("[Tailscale](%s) start: %v", t.option.Name, err)
 			}
 		}()
 	})
+}
+
+func (t *Tailscale) EnsureStarted(ctx context.Context) error {
+	return t.ensureStarted(ctx)
+}
+
+func (t *Tailscale) StartError() error {
+	select {
+	case <-t.backendInitCh:
+		return t.backendInitErr
+	default:
+		return nil
+	}
+}
+
+func (t *Tailscale) LocalClient() (*local.Client, error) {
+	if !t.serverStarted.Load() || t.ctx.Err() != nil {
+		return nil, errTailscaleNotStarted
+	}
+	return t.server.LocalClient()
+}
+
+func (t *Tailscale) DropDir() string {
+	return t.option.DropDir
 }
 
 func (t *Tailscale) acquireStateDir() error {
@@ -432,7 +488,8 @@ func (t *Tailscale) applyExitNodePrefs(ctx context.Context) error {
 		return err
 	}
 	mp := &ipn.MaskedPrefs{
-		ExitNodeIPSet: true,
+		ExitNodeIPSet:   true,
+		AutoExitNodeSet: true,
 	}
 	if t.option.ExitNodeAllowLANAccess != nil {
 		mp.ExitNodeAllowLANAccess = *t.option.ExitNodeAllowLANAccess
@@ -458,8 +515,15 @@ func buildTailscaleMaskedPrefs(option TailscaleOption) (*ipn.MaskedPrefs, error)
 		if autoExitNode, ok := ipn.ParseAutoExitNodeString(option.ExitNode); ok {
 			mp.AutoExitNode = autoExitNode
 			mp.AutoExitNodeSet = true
+			mp.ExitNodeIPSet = true
+			mp.ExitNodeIDSet = true
 			changed = true
 		}
+	} else {
+		mp.ExitNodeIPSet = true
+		mp.ExitNodeIDSet = true
+		mp.AutoExitNodeSet = true
+		changed = true
 	}
 	if option.ExitNodeAllowLANAccess != nil && !tailscaleExitNodeNeedsStatus(option) {
 		mp.ExitNodeAllowLANAccess = *option.ExitNodeAllowLANAccess
@@ -628,6 +692,7 @@ func (t *Tailscale) drainTaildrop() {
 		log.Warnln("[Tailscale](%s) taildrop local client: %v", name, err)
 		return
 	}
+	lastExportErr := map[string]string{}
 	for {
 		if t.ctx.Err() != nil {
 			return
@@ -643,17 +708,41 @@ func (t *Tailscale) drainTaildrop() {
 			}
 			continue
 		}
-		failed := false
-		for _, f := range files {
-			if err := t.exportWaitingFile(lc, f); err != nil {
-				failed = true
-				log.Warnln("[Tailscale](%s) taildrop export %q (retained in inbox): %v", name, f.Name, err)
-			}
-		}
-		if failed && !waitTaildropRetry(t.ctx) {
+		if t.drainTaildropBatch(lc, files, lastExportErr) && !waitTaildropRetry(t.ctx) {
 			return
 		}
 	}
+}
+
+func (t *Tailscale) drainTaildropBatch(lc taildropInbox, files []apitype.WaitingFile, lastExportErr map[string]string) bool {
+	name := t.option.Name
+	present := make(map[string]struct{}, len(files))
+	failed := false
+	for _, f := range files {
+		present[f.Name] = struct{}{}
+		if err := t.exportWaitingFile(lc, f); err != nil {
+			failed = true
+			log.Warnln("[Tailscale](%s) taildrop export %q (retained in inbox): %v", name, f.Name, err)
+			errMsg := err.Error()
+			if lastExportErr[f.Name] != errMsg {
+				lastExportErr[f.Name] = errMsg
+				emitTaildropExportEvent(TaildropExportEvent{
+					ProxyName: name,
+					FileName:  f.Name,
+					Size:      f.Size,
+					Err:       err,
+				})
+			}
+		} else {
+			delete(lastExportErr, f.Name)
+		}
+	}
+	for fileName := range lastExportErr {
+		if _, ok := present[fileName]; !ok {
+			delete(lastExportErr, fileName)
+		}
+	}
+	return failed
 }
 
 type taildropInbox interface {
@@ -703,6 +792,9 @@ func (t *Tailscale) exportWaitingFile(lc taildropInbox, f apitype.WaitingFile) e
 	if size >= 0 && n != size {
 		return fmt.Errorf("size mismatch: got %d want %d", n, size)
 	}
+	if runtime.GOOS != "android" {
+		_ = os.Chmod(tmp, 0o644)
+	}
 	final, err := nonClobberingPath(t.option.DropDir, f.Name)
 	if err != nil {
 		return err
@@ -714,6 +806,12 @@ func (t *Tailscale) exportWaitingFile(lc taildropInbox, f apitype.WaitingFile) e
 		return fmt.Errorf("delete inbox file after export: %w", err)
 	}
 	log.Infoln("[Tailscale](%s) taildrop exported: %s (%d bytes)", name, filepath.Base(final), n)
+	emitTaildropExportEvent(TaildropExportEvent{
+		ProxyName: name,
+		FileName:  filepath.Base(final),
+		Path:      final,
+		Size:      n,
+	})
 	return nil
 }
 
